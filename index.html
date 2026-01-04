@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Neon Ops 2026: Anti-Crash Edition</title>
+    <style>
+        body { margin: 0; background: #000; display: flex; justify-content: center; align-items: center; height: 100vh; overflow: hidden; touch-action: none; font-family: 'Courier New', monospace; }
+        #game-box { position: relative; width: 800px; height: 450px; background: #010510; overflow: hidden; border: 2px solid #0ff; box-shadow: 0 0 25px #0ff; }
+        canvas { width: 100%; height: 100%; display: block; image-rendering: pixelated; }
+        #ui { position: absolute; top: 15px; left: 15px; color: #0ff; font-weight: bold; z-index: 10; pointer-events: none; text-shadow: 2px 2px #000; font-size: 20px; }
+        #shield-bar-bg { width: 200px; height: 12px; background: #300; border: 2px solid #f0f; margin-top: 8px; }
+        #shield-bar-fill { width: 100%; height: 100%; background: #f0f; box-shadow: 0 0 15px #f0f; }
+        #btn-fs-toggle { position: absolute; top: 15px; right: 15px; padding: 10px 15px; background: rgba(0,255,255,0.1); border: 2px solid #0ff; color: #0ff; font-size: 14px; font-weight: bold; cursor: pointer; z-index: 30; border-radius: 5px; }
+        .controls { position: absolute; bottom: 20px; width: 100%; display: flex; justify-content: space-around; z-index: 20; padding: 0 10px; box-sizing: border-box; }
+        .btn { width: 80px; height: 80px; background: rgba(0,255,255,0.05); border: 3px solid #0ff; border-radius: 15px; display: flex; justify-content: center; align-items: center; font-size: 12px; color: #0ff; font-weight: bold; user-select: none; touch-action: none; }
+        .btn:active { background: rgba(0,255,255,0.4); }
+        #reload-msg { color: #f00; animation: blink 0.4s infinite; display: none; margin-left: 10px; }
+        @keyframes blink { 50% { opacity: 0; } }
+    </style>
+</head>
+<body>
+
+<div id="game-box">
+    <button id="btn-fs-toggle">Full Screen</button>
+    <div id="ui">
+        SCORE: <span id="score">0</span> | <span id="s-status">READY</span><br>
+        AMMO: <span id="ammo-val">3</span>/3 <span id="reload-msg">RELOADING</span>
+        <div id="shield-bar-bg"><div id="shield-bar-fill"></div></div>
+    </div>
+    <canvas id="game"></canvas>
+    <div class="controls">
+        <div style="display:flex; gap:15px;">
+            <div id="btn-l" class="btn">L-MOVE</div>
+            <div id="btn-r" class="btn">R-MOVE</div>
+        </div>
+        <div id="btn-s" class="btn" style="border-color:#f0f; color:#f0f;">SHIELD</div>
+        <div id="btn-f" class="btn">FIRE</div>
+        <div id="btn-j" class="btn">JUMP</div>
+    </div>
+</div>
+
+<script>
+(function() {
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const gameBox = document.getElementById('game-box');
+    canvas.width = 800; canvas.height = 450;
+
+    let audioCtx = null, musicStarted = false;
+    function initAudio() { 
+        if(!audioCtx) { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); startMusic(); }
+        if(audioCtx.state === 'suspended') audioCtx.resume();
+    }
+
+    function playSnd(f, t, d, v, slide = 0, filterFreq = 1500) {
+        if (!audioCtx || audioCtx.state !== 'running') return;
+        try {
+            const o = audioCtx.createOscillator();
+            const g = audioCtx.createGain();
+            const filter = audioCtx.createBiquadFilter();
+            o.type = t; 
+            o.frequency.setValueAtTime(f, audioCtx.currentTime);
+            if(slide > 0) o.frequency.exponentialRampToValueAtTime(slide, audioCtx.currentTime + d);
+            filter.type = 'lowpass';
+            filter.frequency.setValueAtTime(filterFreq, audioCtx.currentTime);
+            g.gain.setValueAtTime(v, audioCtx.currentTime);
+            g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + d);
+            o.connect(filter); filter.connect(g); g.connect(audioCtx.destination);
+            o.start(); o.stop(audioCtx.currentTime + d);
+        } catch(e) {}
+    }
+
+    function startMusic() {
+        if (musicStarted) return; musicStarted = true;
+        const bassNotes = [55, 55, 65, 48, 55, 55, 73, 62]; 
+        let step = 0;
+        setInterval(() => {
+            const freq = bassNotes[step % bassNotes.length];
+            const filterMod = 600 + Math.sin(step * 0.4) * 400;
+            playSnd(freq, 'sawtooth', 0.25, 0.12, 0, filterMod);
+            if(step % 4 === 0) playSnd(50, 'sine', 0.4, 0.3, 20);
+            if(step % 4 === 2) for(let i=0; i<3; i++) playSnd(100+Math.random()*400, 'sawtooth', 0.05, 0.04);
+            step++;
+        }, 140);
+    }
+
+    const player = { x: 100, y: 100, w: 42, h: 72, vx: 0, vy: 0, grounded: false, dir: 1, score: 0, shielding: false, anim: 0 };
+    const weapon = { ammo: 3, maxAmmo: 3, reloading: false, lastShot: 0 };
+    const phys = { grav: 0.68, fric: 0.82, jump: -14, speed: 6.2 };
+    const input = { l: false, r: false, j: false, f: false, s: false };
+    
+    let shieldCharge = 180, shieldCooldown = 0, cameraX = 0;
+    let platforms = [], enemies = [], eBullets = [], pBullets = [];
+
+    function resetGame() {
+        pBullets = []; eBullets = []; enemies = [];
+        player.x = 100; player.y = 100; player.vx = 0; player.vy = 0;
+        player.score = 0; player.shielding = false;
+        weapon.ammo = 3; weapon.reloading = false;
+        shieldCharge = 180; shieldCooldown = 0; cameraX = 0;
+        platforms = [{ x: 0, y: 350, w: 1000, h: 600 }];
+        document.getElementById('reload-msg').style.display = 'none';
+        playSnd(60, 'sawtooth', 0.6, 0.15, 30);
+    }
+
+    function drawAgent(x, y, dir, isEnemy, anim, isShield) {
+        ctx.save();
+        ctx.translate(x + 21, y + 36);
+        if(dir === -1) ctx.scale(-1, 1);
+        const color = isEnemy ? '#f22' : (isShield ? '#f0f' : '#0ff');
+        ctx.fillStyle = '#111';
+        const moveOff = Math.sin(anim) * 12;
+        ctx.fillRect(-14, 18 + moveOff, 11, 22);
+        ctx.fillRect(3, 18 - moveOff, 11, 22);
+        ctx.fillStyle = color;
+        ctx.fillRect(-20, -18, 40, 38);
+        ctx.fillStyle = isEnemy ? '#400' : '#022';
+        ctx.fillRect(-17, -40, 34, 25);
+        ctx.fillStyle = isEnemy ? '#f00' : '#0ff';
+        ctx.fillRect(6, -32, 11, 5); 
+        ctx.restore();
+    }
+
+    function rectIntersect(x1, y1, w1, h1, x2, y2, w2, h2) {
+        return x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2;
+    }
+
+    function update() {
+        if (player.y > 1000 || isNaN(player.x)) { resetGame(); return; }
+
+        if (input.s && !input.f && shieldCharge > 0 && shieldCooldown <= 0) {
+            player.shielding = true; shieldCharge -= 2.4;
+            if (shieldCharge <= 0) shieldCooldown = 180;
+        } else {
+            player.shielding = false;
+            if (shieldCooldown > 0) shieldCooldown--;
+            if (shieldCharge < 180) shieldCharge += 0.8;
+        }
+
+        if (input.l) { player.vx = -phys.speed; player.dir = -1; player.anim += 0.25; }
+        else if (input.r) { player.vx = phys.speed; player.dir = 1; player.anim += 0.25; }
+        else { player.vx *= phys.fric; }
+
+        if (input.f && !player.shielding && !weapon.reloading && Date.now() - weapon.lastShot > 180) {
+            pBullets.push({ x: player.x + (player.dir > 0 ? 50 : -15), y: player.y + 40, vx: player.dir * 20, life: 60 });
+            weapon.ammo--; weapon.lastShot = Date.now();
+            playSnd(1500, 'square', 0.05, 0.06, 400);
+            if(weapon.ammo <= 0) {
+                weapon.reloading = true; document.getElementById('reload-msg').style.display = 'inline';
+                setTimeout(() => { weapon.ammo = 3; weapon.reloading = false; if(document.getElementById('reload-msg')) document.getElementById('reload-msg').style.display = 'none'; }, 1100);
+            }
+        }
+
+        player.x += player.vx;
+        platforms.forEach(p => {
+            if (rectIntersect(player.x, player.y, player.w, player.h, p.x, p.y, p.w, p.h)) {
+                if (player.vx > 0) player.x = p.x - player.w; else if (player.vx < 0) player.x = p.x + p.w;
+            }
+        });
+
+        if (input.j && player.grounded) { player.vy = phys.jump; player.grounded = false; playSnd(300, 'triangle', 0.15, 0.08); }
+        input.j = false;
+        player.vy += phys.grav; player.y += player.vy; player.grounded = false;
+
+        platforms.forEach(p => {
+            if (rectIntersect(player.x, player.y, player.w, player.h, p.x, p.y, p.w, p.h)) {
+                if (player.vy > 0) { player.y = p.y - player.h; player.vy = 0; player.grounded = true; }
+                else if (player.vy < 0) { player.y = p.y + p.h; player.vy = 0; }
+            }
+        });
+
+        enemies.forEach(en => {
+            en.x += en.sp; if (en.x > en.max || en.x < en.min) en.sp *= -1;
+            if (rectIntersect(player.x, player.y, player.w, player.h, en.x, en.y, en.w, en.h)) resetGame();
+            en.cooldown = (en.cooldown || 0) - 1;
+            if (en.cooldown <= 0 && Math.abs(player.x - en.x) < 550) {
+                eBullets.push({x: en.x + 20, y: en.y + 40, vx: (player.x < en.x ? -8 : 8)});
+                en.cooldown = 110;
+            }
+        });
+
+        for(let i = pBullets.length - 1; i >= 0; i--) {
+            pBullets[i].x += pBullets[i].vx;
+            let hit = false;
+            for(let j = enemies.length - 1; j >= 0; j--) {
+                if(rectIntersect(pBullets[i].x, pBullets[i].y, 16, 6, enemies[j].x, enemies[j].y, enemies[j].w, enemies[j].h)) {
+                    enemies.splice(j, 1); hit = true; player.score += 100; playSnd(150, 'square', 0.1, 0.12); break;
+                }
+            }
+            if(hit || pBullets[i].life-- < 0) pBullets.splice(i, 1);
+        }
+
+        for(let i = eBullets.length - 1; i >= 0; i--) {
+            eBullets[i].x += eBullets[i].vx;
+            if (player.shielding && rectIntersect(eBullets[i].x, eBullets[i].y, 12, 5, player.x - 25, player.y - 25, 95, 120)) {
+                eBullets.splice(i, 1); playSnd(2000, 'sine', 0.05, 0.04);
+            } else if (rectIntersect(eBullets[i].x, eBullets[i].y, 12, 5, player.x, player.y, player.w, player.h)) {
+                resetGame(); return;
+            }
+        }
+
+        if (platforms.length > 0 && platforms[platforms.length-1].x < player.x + 850) {
+            let last = platforms[platforms.length-1];
+            let nx = last.x + last.w + 100 + Math.random() * 50;
+            let ny = last.y + (Math.random() * 100 - 50);
+            if (ny < 160) ny = 160; if (ny > 360) ny = 360;
+            platforms.push({x: nx, y: ny, w: 500 + Math.random() * 200, h: 600});
+            if(Math.random() > 0.45) enemies.push({x: nx + 200, y: ny - 72, w: 42, h: 72, min: nx, max: nx + 450, sp: 2.8, cooldown: 65, anim: 0});
+        }
+
+        cameraX = Math.floor(player.x - 220);
+        if(isNaN(cameraX)) cameraX = 0;
+
+        document.getElementById('score').innerText = player.score;
+        document.getElementById('ammo-val').innerText = weapon.ammo;
+        document.getElementById('shield-bar-fill').style.width = (shieldCharge / 180 * 100) + '%';
+        document.getElementById('s-status').innerText = shieldCooldown > 0 ? 'COOLDOWN' : (player.shielding ? 'ACTIVE' : 'READY');
+    }
+
+    function render() {
+        ctx.fillStyle = '#010510'; ctx.fillRect(0,0,800,450);
+        ctx.save(); ctx.translate(-cameraX, 0);
+        platforms.forEach(p => {
+            ctx.fillStyle = '#051b33'; ctx.fillRect(p.x, p.y, p.w, p.h);
+            ctx.strokeStyle = '#0ff'; ctx.lineWidth = 4; ctx.strokeRect(p.x, p.y, p.w, p.h);
+        });
+        drawAgent(player.x, player.y, player.dir, false, player.anim, player.shielding);
+        if(player.shielding) {
+            ctx.strokeStyle = '#f0f'; ctx.lineWidth = 4; ctx.beginPath();
+            ctx.arc(player.x + 21, player.y + 36, 60, 0, Math.PI*2); ctx.stroke();
+        }
+        enemies.forEach(en => { en.anim += 0.12; drawAgent(en.x, en.y, en.sp > 0 ? 1 : -1, true, en.anim, false); });
+        ctx.fillStyle = '#0ff'; pBullets.forEach(b => ctx.fillRect(b.x, b.y, 16, 6));
+        ctx.fillStyle = '#f00'; eBullets.forEach(b => ctx.fillRect(b.x, b.y, 12, 5));
+        ctx.restore();
+    }
+
+    let lastTime = performance.now();
+    function loop(now) {
+        let delta = now - lastTime;
+        if (delta >= 16) { update(); render(); lastTime = now; }
+        requestAnimationFrame(loop);
+    }
+
+    document.getElementById('btn-fs-toggle').addEventListener('click', () => {
+        initAudio();
+        if (!document.fullscreenElement) gameBox.requestFullscreen().catch(() => {});
+        else document.exitFullscreen();
+    });
+
+    const setKey = (id, v) => { 
+        initAudio(); if(id==='btn-l') input.l = v; if(id==='btn-r') input.r = v; 
+        if(id==='btn-f') input.f = v; if(id==='btn-s') input.s = v; 
+        if(id==='btn-j' && v) input.j = true; 
+    };
+
+    ['btn-l','btn-r','btn-f','btn-s','btn-j'].forEach(id => {
+        const el = document.getElementById(id);
+        el.onpointerdown = (e) => { e.preventDefault(); setKey(id, true); };
+        el.onpointerup = (e) => { e.preventDefault(); setKey(id, false); };
+        el.onpointercancel = (e) => { e.preventDefault(); setKey(id, false); };
+    });
+
+    resetGame();
+    requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
