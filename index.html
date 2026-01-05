@@ -266,5 +266,40 @@
     requestAnimationFrame(loop);
 })();
 </script>
+
+<!-- ВСЁ ДЛЯ PWA В ОДНОМ МЕСТЕ (просто добавь этот блок) -->
+<script>
+// 1. Service Worker (сам создаст файл)
+if ('serviceWorker' in navigator) {
+  const swContent = `
+self.addEventListener('install', e => console.log('PWA установлен'));
+self.addEventListener('fetch', e => {});
+  `;
+  
+  // Создаём виртуальный файл sw.js
+  const blob = new Blob([swContent], {type: 'application/javascript'});
+  const swUrl = URL.createObjectURL(blob);
+  navigator.serviceWorker.register(swUrl);
+}
+
+// 2. Манифест (тоже сам создаст)
+const manifest = {
+  "name": "Neon Ops 2026",
+  "short_name": "Neon Ops", 
+  "start_url": ".",
+  "display": "fullscreen",
+  "background_color": "#000000",
+  "theme_color": "#00ffff"
+};
+
+// Добавляем манифест в страницу
+const link = document.createElement('link');
+link.rel = 'manifest';
+link.href = 'data:application/json,' + encodeURIComponent(JSON.stringify(manifest));
+document.head.appendChild(link);
+
+console.log('PWA готово! Можно загружать в PWA Builder');
+</script>
+
 </body>
 </html>
